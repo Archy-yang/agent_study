@@ -77,6 +77,18 @@ Profile 可以记录 Worker 懂 Go、可用什么测试工具、接受哪种工�
 
 可以用独立 worktree 给不同写任务提供隔离目录，并按路径范围、基础版本或租约约束写入。文件不同仍可能有语义冲突，比如一方改配置默认值，另一方改读取语义；合并后要对集成版本重跑验收。只读调查若能访问同一固定快照，可以并行；Reviewer 要验证本次改动，就必须等到候选版本形成。Worktree 管理 Git 工作区，实际文件、网络和凭据隔离还需执行环境与权限策略配合。 [10 的沙箱与权限](10-agent-safety-permissions-and-reliability.md#4-沙箱限制工具进程实际能做什么) · [14 Coding Agent 实践](../04-special-topics/14-coding-agent-engineering.md)
 
+### 给两个产品同一张只读工单
+
+沿用 [08 的固定版本](../02-core-mechanisms/08-harness-engineering.md#固定版本看一次写前拦截)。主 Agent 委派 `retry-reviewer` 检查指定 worker 快照：只读循环和重试上限，引用文件位置，报告哪个用例还需要实际执行。
+
+| 角色配置与调用 | Claude Code 2.1.50 | OpenCode 1.2.0 |
+| --- | --- | --- |
+| 子 Agent 定义 | 在项目 `.claude/agents/retry-reviewer.md` 中配置 `name`、`description`，用 `tools: Read, Grep, Glob` 明确列出可用工具。把工单交给有独立上下文的子 Agent | 配置 `mode: subagent` 的 `retry-reviewer`，例如通过项目 `opencode.json` 的 `agent` 条目。为子 Agent 分开声明 `read`、`grep`、`glob` 和对 `edit`、`bash` 的拒绝策略，同时核对其他工具及 MCP 权限 |
+| 谁能发出委派 | 父会话的配置控制子 Agent 调用入口。创建子任务后，诊断者拿工单里的证据和范围继续工作 | 模型通过 `task` 请求命名角色。标签源码对这条路径按目标角色检查 `task` 权限，然后创建带父会话 ID 的子会话。显式用户调用有自己的入口 |
+| 如何验收回传 | 核对候选版本、引用和工具记录。只读角色可以报告「需复测」 | 同样核对，另可用工具事件里的子会话 ID 串起委派和结果 |
+
+不要把执行测试的权限从父会话复制给只读定位者。它可以提出要跑的用例，真正运行由有明确权限的独立验收器完成。本章 Python 练习用工单 ID、作用域和快照模拟这条边界，产品表可用来找相应的事件和配置入口。 [Claude Code 子 Agent](https://code.claude.com/docs/en/sub-agents#frontmatter-reference) · [OpenCode 1.2.0 子任务源码](https://github.com/anomalyco/opencode/blob/v1.2.0/packages/opencode/src/tool/task.ts#L24-L108) · [OpenCode 1.2.0 Agent 权限](https://github.com/anomalyco/opencode/blob/v1.2.0/packages/web/src/content/docs/permissions.mdx#agents)
+
 ## 4. 管理在途任务、改派和失败
 
 每个子工单保存独立状态，例如 `created`、`running`、`waiting`、`succeeded`、`failed`、`cancelled`，并与父任务关联。主 Agent 通过已登记状态/回执收集结果，不以消息到达先后推断依赖满足。工具操作用自己的操作 ID 追踪，子任务完成也不自动等于父任务验收通过。
@@ -100,9 +112,15 @@ Profile 可以记录 Worker 懂 Go、可用什么测试工具、接受哪种工�
 3. **取得独立证据。** Reviewer 在候选版本执行只读检查，输出实际测试结果或明确缺少什么。协调者从登记的审查身份接收结果，并比较工单、资源和受测版本。Worker 交回的审查文字可供参考，验收入口应核对实际的 Reviewer 回执。
 4. **接受或打回。** 只有最终可交付版本满足验收和权限边界时才允许成功。失败时交回具体用例、受测版本和证据，避免重复无关调查。
 
-**独立性依赖取证方法与权限。** Reviewer 可以用与 Worker 相同的底层模型，仍需要单独读取候选、独立运行确定性检查，并有能力报告 Worker 缺少的用例。两个角色共享同一份有缺陷的测试集，意见一致也抓不到共同盲点。给这个案例加一个负例：「第二次成功，却仍发生第三次执行」，并让审查代码明确核对实际调用次数，比请两个模型各自评价「看起来是否正确」更能定位差异。审查仍无法看见完整系统时，应指出验证范围，不能把局部通过推广成全量保障。
+**独立性依赖取证方法与权限。** Reviewer 可以用与 Worker 相同的底层模型，同时单独读取候选、运行确定性检查，并报告 Worker 缺少的用例。审查报告应列出实际验证范围。
 
 只读 Reviewer 不修改候选；它发现问题就报告，由主 Agent 按需重派。若它测试了版本 1，主 Agent 现在看到版本 2，那么版本 1 的通过只是历史证据，应重新生成当前快照并再次验收。第 11 章的旧版本反例在多 Agent 中仍同样成立。
+
+### 同模型的两票会漏掉同一个反例
+
+沿用 [11 的提前停止反例](11-agent-evaluation-and-observability.md#同一版本也可能漏测提前停止)。生成者交付版本 1 后，审核者在另一个角色里读取同一份摘要。摘要里的两个用例都通过，两次模型判断都批准。角色和提示可以分开，模型及输入证据仍可能有相同的覆盖缺口。即使换一个模型，只给这份摘要，也无法从中确认第二次成功时实际调用了几次。
+
+独立验收读取同一候选版本，在只读环境重新运行三个用例，核对每项的返回状态和实际调用次数。第二次成功的用例返回成功，实际执行了 3 次，期望 2 次，因此打回版本 1。主 Agent 应交回的反馈是「第二次成功后仍发出第三次调用」，并附受测版本与用例结果。换上正常候选作为正例时，独立验收通过，表明这个门槛仍能交付合格产物。
 
 ## 6. 沿用第 11 章的基线，比较委派成本
 
@@ -125,6 +143,7 @@ Profile 可以记录 Worker 懂 Go、可用什么测试工具、接受哪种工�
 把 [02 的 Harness](../01-first-agent/02-agent-loop.md#09-实践任务)、[04 的 Planner](../02-core-mechanisms/04-planning-and-decision-systems.md#09-实践任务)、[11 的评分器](11-agent-evaluation-and-observability.md#6-手写一个-trace-评分器和-ab-练习) 分别保存为 `mini_harness.py`、`planning_worker.py`、`evaluation_lab.py`。将下方代码保存为同目录的 `multi_agent_lab.py`，使用 Python 3.10 或更新版本。
 
 - 运行 `python3 multi_agent_lab.py --demo`，看两组评分、实际动作数和 Reviewer 回执。
+- 运行 `python3 multi_agent_lab.py --early-stop`，对照共同盲点与独立验收。
 - 运行 `python3 multi_agent_lab.py`，检查工单边界、作用域、审查缺失、结果绑定和三条基线。
 
 修复侧复用第 11 章的本地夹具。Reviewer 只接收不可变的快照，从配置值独立推演三个检查，不读 Worker 的验收结论，也没有可调用的写接口。快照只代表这个内存模型；真实 Go 项目要通过只读执行环境，对同一候选版本运行测试。
@@ -136,7 +155,7 @@ import unittest
 
 from evaluation_lab import (
     CASES, EXPECTED_CHECKS, FIX, READ_ONLY, STALE,
-    Trial, TracedWorkspace, evaluate, run_case,
+    Trial, TracedWorkspace, early_stop_trace, evaluate, run_case,
 )
 from mini_harness import Observation, completion_check, run
 from planning_worker import PlannedCall, Planner
@@ -288,6 +307,15 @@ def demo():
 
 
 class MultiAgentTests(unittest.TestCase):
+    def test_shared_model_agreement_does_not_detect_late_stop(self):
+        _, generated, reviewed, acceptance = early_stop_trace()
+        self.assertEqual((generated["role"], reviewed["role"]), ("generator", "reviewer"))
+        self.assertEqual(generated["model"], reviewed["model"])
+        self.assertEqual(generated["batch"], reviewed["batch"])
+        self.assertTrue(generated["accepted"] and reviewed["accepted"])
+        self.assertFalse(acceptance["accepted"])
+        self.assertTrue(early_stop_trace(faulty=False)[-1]["accepted"])
+
     def test_delegated_cases_match_single_agent_baseline(self):
         for case in CASES:
             with self.subTest(case=case.name):
@@ -366,6 +394,11 @@ class MultiAgentTests(unittest.TestCase):
 if __name__ == "__main__":
     if sys.argv[1:] == ["--demo"]:
         demo()
+    elif sys.argv[1:] == ["--early-stop"]:
+        _, generated, reviewed, acceptance = early_stop_trace()
+        print(f"Generator accepted={generated['accepted']}; Reviewer accepted={reviewed['accepted']}")
+        print(f"Independent acceptance r{acceptance['revision']}: {acceptance['accepted']}")
+        print(f"Second success: actual={acceptance['checks'][1]}, expected={acceptance['expected'][1]}")
     else:
         unittest.main(verbosity=2)
 ```

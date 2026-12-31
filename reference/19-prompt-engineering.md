@@ -114,6 +114,21 @@ Go worker 持续失败时执行了 4 次，任务要求最多 3 次，包含首�
 
 上线前对真实模型做配对运行，以 2 × 2 矩阵区分示例和 Schema 的效果。固定模型与工作区快照、工具列表、授权、输出预算和评分器，记录每个版本的提示用量与延迟。除当前样本外，留出未看过的描述、循环本来有错、证据过期和只读授权等反例，避免为这条 worker 输入背答案。换模型或采样参数时另做对照。 [11 的控制变量实验](../03-reliable-agents/11-agent-evaluation-and-observability.md#5-固定任务和模型单独验证-harness)
 
+### 从 Trace 判断该调参、换模型还是做 SFT
+
+沿用 [11 的提前停止反例](../03-reliable-agents/11-agent-evaluation-and-observability.md#同一版本也可能漏测提前停止)和 [12 的两个角色](../03-reliable-agents/12-multi-agent-engineering.md#同模型的两票会漏掉同一个反例)。生成者和审核者都接受版本 1，独立验收却测出第二次成功后仍执行了第三次。先补齐检查，再把「实际 3 次，期望 2 次」送回审核，分两层看结果：
+
+1. **模型请求里缺证据。** Trace 里没有第二次成功的检查结果时，先补测试以及结果传递。验收条件可以写成「读取每项实际调用次数，任一项不符就拒绝，并引用受测版本和用例」。同时保留独立验收，确保模型误判时也不会交付。
+2. **证据已经齐全。** 用同一个候选、同一份完整输入和独立判据复测。如果输出仍批准，检查是否稳定重现、是否与截断或采样有关、换模型后是否改善。一次失败只能定位要继续查的环节。
+
+| 选择 | 哪种实测现象支持这个选择 | 怎样验证 |
+| --- | --- | --- |
+| 调推理参数 | Trace 显示输出经常在审核结论处截断，或相同输入的审核结果随采样波动 | 一次只改输出预算或采样参数。重复运行负例与正常候选，核对误通过、误拒绝及额外时延 |
+| 换模型 | 证据与规则齐全，输出完整，但原模型在不同 worker 变体上持续误把「最后成功」判作「及时停止」 | 固定任务、语义等价的输入、工具和独立验收。新模型先在保留集达到误通过上限，再比较费用与尾延迟 |
+| 做监督微调（SFT） | 同类决策涉及大量重复任务，提示和模型对照后仍有稳定错误，且有足够可靠的领域示范 | 用人工核过的「证据 → 审核决定」样本训练，包含及时停止、晚停和缺证据。按任务家族留出变体，与原模型及提示基线比较漏检、误拒绝与成本 |
+
+这个反例的次数可以由程序直接比对，生产验收应让程序守住这条规则。只有当开放诊断或审核解释本身还需要提升时，才比较模型方案。一个漏测用例足以加回归，单凭它不足以支持 SFT。
+
 ### 提示和 Schema 都是执行之前的输入
 
 当输出格式错了，可以回填短而明确的解析错误，并在预算内重新请求完整对象。当格式正确却选错动作，应检查是否缺少证据、工具描述过于相似、示例省掉了反例，或者应用本来就该用程序限制步骤。权限拒绝应保留真实原因；未取得当前版本的验收证据时，助手的「已修复」只是一条提议。工具写入和任务交付都应以运行时的实际事实为准。 [08 的完成证据](../02-core-mechanisms/08-harness-engineering.md#4-让执行结果成为可验证的完成证据)
@@ -123,6 +138,8 @@ Go worker 持续失败时执行了 4 次，任务要求最多 3 次，包含首�
 先手工填上四组对照的三列：预设选择、格式校验、实际分发。然后把循环证据换成旧版本，预测少样本组会选什么。最后在工具备注里放一条看似示例或许可的普通文本，确认它仍在 Tool 角色中。
 
 保存为 `prompt_lab.py`，用 Python 3.10 或更新版本运行 `python3 prompt_lab.py --demo` 看矩阵，运行 `python3 prompt_lab.py` 做验收。适配器是受控替身：示例只读取应用自己的示例块，结构化模式只改变同一提议的表示方式。本地校验只实现上面的窄 Schema，工具执行通过内存记录模拟。
+
+要接着追查提前停止反例，把本文件和 [11 的练习及其依赖](../03-reliable-agents/11-agent-evaluation-and-observability.md#6-手写一个-trace-评分器和-ab-练习)放在同一目录，运行 `python3 prompt_lab.py --trace-triage`。先看原审核收到哪些检查，再看把完整证据交给同一个替身后会怎样。这个替身即使看到完整结果也只看成功标记，独立验收会继续拒绝。根据这两次输出，指出哪一处属于用例覆盖问题，哪一处属于决策规则问题。练习没有真实采样、模型替换或训练，表中的三种选择需要在真实模型上另外对照。
 
 ```python
 from dataclasses import asdict, dataclass, replace
@@ -343,9 +360,21 @@ class PromptTests(unittest.TestCase):
         self.assertEqual(harness.calls, [])
 
 
+def trace_triage():
+    from evaluation_lab import early_stop_trace, shared_model_accepts
+
+    report, _, review, independent = early_stop_trace()
+    print(f"Original cases={report['success_cases']}, reviewer accepted={review['accepted']}")
+    print(f"Full checks={independent['checks']}, expected={independent['expected']}")
+    print(f"Same reviewer with full checks: accepted={shared_model_accepts(independent['checks'])}")
+    print(f"Independent acceptance: accepted={independent['accepted']}")
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--demo"]:
         demo()
+    elif sys.argv[1:] == ["--trace-triage"]:
+        trace_triage()
     else:
         unittest.main(verbosity=2)
 ```

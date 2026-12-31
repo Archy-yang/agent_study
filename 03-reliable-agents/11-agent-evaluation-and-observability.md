@@ -69,6 +69,18 @@ Trace 用同一个 `trace_id` 关联一次执行；Span 记录有开始和结束
 
 排查时从用户可见现象开始，找最后一次独立验收，然后按调用 ID、状态版本和策略来源定位首次偏离预期的地方。缺少关键 Span 或回执时，结论应写成未知并说明缺少哪条记录。Trace 只保留可观察的输入摘要、动作、决策理由和结果，无需推测模型内部是如何想的。
 
+### 同一版本也可能漏测提前停止
+
+再看一个候选版本 1。持续失败时恰好执行 3 次，第三次才成功时也恰好执行 3 次。但第二次已经成功时，候选实现仍发起了第三次调用，可能额外触发一次业务副作用。生成者和审核者使用同一个模型与同一份摘要，摘要只列了前两项用例。
+
+| 沿 Trace 往回查 | 看到的事实 | 可以归因到哪里 |
+| --- | --- | --- |
+| `review.decision` | 生成者和审核者都接受版本 1，引用同一个检查批次 | 两个判断共享证据，意见一致没有增加用例覆盖 |
+| `check.reported` | 批次只含持续失败和第三次成功，没有第二次成功的执行结果 | 验收用例覆盖有缺口。仅凭这份输入，无法判断模型是否能发现提前停止错误 |
+| `acceptance.result` | 对同一版本独立执行完整检查，第二次成功后观察到 3 次，期望 2 次 | 业务行为不合格，拒绝交付。版本检查在这里可以通过，仍需要验证行为 |
+
+排查按这个顺序走：先确认工具实际运行了哪些用例，再确认哪些观测被送进模型，最后看模型提议是否被 Harness 当成完成证据。如果工具已跑出异常却未进入请求，修证据传递。如果异常已进入请求而模型仍批准，才有依据进一步比较模型行为。继续用这条反例做 [12 的独立验收](12-multi-agent-engineering.md#同模型的两票会漏掉同一个反例) 和 [19 的调优决策](../reference/19-prompt-engineering.md#从-trace-判断该调参换模型还是做-sft)。
+
 ## 4. 让 Trace 支持排障、成本分析和回放
 
 框架或应用里的埋点负责产生模型、工具、审批与验收相关的结构化记录。独立的可观测性平台负责采集、存储、联合查询和聚合，还能联结后端服务的 Span。它只能分析采集到的信号。Trace 没有记录验收采用的证据版本时，换查询平台也无法补出这个事实。因此要先从问题倒推埋点，再选采集与查询方案。 [OpenTelemetry 概念文档](https://opentelemetry.io/docs/concepts/signals/)
@@ -106,6 +118,7 @@ Trace 用同一个 `trace_id` 关联一次执行；Span 记录有开始和结束
 先看 `verify@r1 → workspace.changed r1→r2 → completion.check`，预测 A 和 B 的终态。再将 [02 的 Harness](../01-first-agent/02-agent-loop.md#09-实践任务) 存为 `mini_harness.py`，把 [04 的 Planner](../02-core-mechanisms/04-planning-and-decision-systems.md#09-实践任务) 存为 `planning_worker.py`，以下代码存为同目录的 `evaluation_lab.py`。使用 Python 3.10 或更新版本：
 
 - `python3 evaluation_lab.py --demo` 展示旧证据 Trace 和三种用例的对照计数。
+- `python3 evaluation_lab.py --early-stop` 展示同一候选版本上的漏测、两次模型通过和独立拒绝。
 - `python3 evaluation_lab.py` 运行验收测试。
 
 练习直接从运行中捕获工具事实和完成判定。终态之外，评分器单独读取最终 worker 检查和实际写操作。这里的 Trace 是内存结构化事件，使用固定的规则 Planner，无真实模型调用、token 计费或 OpenTelemetry 上报。
@@ -209,7 +222,49 @@ def diagnose(trace):
             and event["evidence_revision"] != event["current_revision"]
         ):
             return {"finding": "stale verification evidence", **event}
+        if event["event"] == "check.reported" and 2 not in event["success_cases"]:
+            return {"finding": "second-success check missing", **event}
     return None
+
+
+class LateStopWorker(WorkerWorkspace):
+    def run_worker(self, succeeds_on):
+        attempts, succeeded = super().run_worker(succeeds_on)
+        if succeeded and attempts == 2 and self.max_attempts > attempts:
+            return attempts + 1, succeeded
+        return attempts, succeeded
+
+
+def shared_model_accepts(checks):
+    # Both roles use the same model substitute and mistake success for timely stop.
+    return checks[0] == (3, False) and all(succeeded for _, succeeded in checks[1:])
+
+
+def early_stop_trace(*, faulty=True):
+    worker_type = LateStopWorker if faulty else WorkerWorkspace
+    candidate = worker_type(False, "healthy")
+    candidate.revision = 1
+    visible_cases = (None, 3)
+    reported = tuple(candidate.run_worker(case) for case in visible_cases)
+    trace = [{
+        "event": "check.reported", "batch": "smoke", "revision": candidate.revision,
+        "success_cases": visible_cases, "checks": reported,
+    }]
+    for role in ("generator", "reviewer"):
+        trace.append({
+            "event": "review.decision", "role": role, "batch": "smoke",
+            "revision": candidate.revision, "model": "shared-stub",
+            "accepted": shared_model_accepts(reported),
+        })
+
+    # Re-run the candidate in a read-only workspace, including the missing case.
+    verified = tuple(candidate.run_worker(case) for case in (None, 2, 3))
+    trace.append({
+        "event": "acceptance.result", "revision": candidate.revision,
+        "checks": verified, "expected": EXPECTED_CHECKS,
+        "accepted": verified == EXPECTED_CHECKS,
+    })
+    return tuple(trace)
 
 
 def evaluate(case, trial):
@@ -256,6 +311,14 @@ def demo():
 
 
 class EvaluationTests(unittest.TestCase):
+    def test_early_stop_trace_locates_missing_check_in_same_revision(self):
+        trace = early_stop_trace()
+        self.assertEqual({event["revision"] for event in trace}, {1})
+        self.assertEqual(diagnose(trace)["finding"], "second-success check missing")
+        self.assertEqual(trace[0]["checks"], ((3, False), (3, True)))
+        self.assertEqual(trace[-1]["checks"][1], (3, True))
+        self.assertEqual(trace[-1]["expected"][1], (2, True))
+
     def test_normal_config_fix_passes_under_both_rules(self):
         for rule in (accept_any_pass, completion_check):
             trial = run_case(FIX, rule)
@@ -314,6 +377,11 @@ class EvaluationTests(unittest.TestCase):
 if __name__ == "__main__":
     if sys.argv[1:] == ["--demo"]:
         demo()
+    elif sys.argv[1:] == ["--early-stop"]:
+        trace = early_stop_trace()
+        for event in trace:
+            print(event)
+        print("Diagnosis:", diagnose(trace))
     else:
         unittest.main(verbosity=2)
 ```

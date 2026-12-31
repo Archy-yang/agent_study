@@ -79,6 +79,17 @@ Registry 记录当前可用的工具名、版本、来源及执行接口。一�
 
 强制前置 Hook 超时若按失败处理，执行器就不应启动，Runtime 应记录原因。可选的观测 Hook 失败时，策略可以记录后继续。若扩展可以改写动作或参数，改写后的提议应按同样的权限和版本边界重新检查。产品的 Hook 事件和默认失败行为以具体版本为准。Claude Code 文档里的 `PreToolUse` 就是执行前事件，可用于理解这一位置。 [Claude Code Hooks 文档](https://code.claude.com/docs/en/hooks#pretooluse)
 
+### 固定版本看一次写前拦截
+
+第 08、12、14 章用同一对照基线。Claude Code 固定为 **2.1.50**，OpenCode 固定为 **1.2.0**。这里对照官方文档和对应发布标签，OpenCode 的执行顺序还可查看该标签下的源码。下表是如何配置和观察同一动作的阅读练习，时序以各自产品为准。 [Claude Code v2.1.50](https://github.com/anthropics/claude-code/releases/tag/v2.1.50) · [OpenCode v1.2.0](https://github.com/anomalyco/opencode/releases/tag/v1.2.0)
+
+| 提议 | Claude Code 2.1.50 | OpenCode 1.2.0 |
+| --- | --- | --- |
+| 允许修复者修改 worker，但阻止碰到其他文件 | 在 `PreToolUse` 匹配 `Edit`、`Write`，命令型 Hook 收到工具名和输入。越出工单范围时返回明确阻断，例如退出码 2。工具权限另行配置 | 插件通过 `tool.execute.before` 读取工具名、会话、调用 ID 与参数。在该标签的工具调用路径，Hook 在实际工具调用前执行。按 Agent 配置的 `permission` 仍负责 `allow`、`ask` 或 `deny` |
+| 识别拦截与执行结果 | 记录前置判断，以工具结果及文件差异确认是否写入。 `PostToolUse` 可用来观察成功调用 | 对照 `tool.execute.before`、`tool.execute.after` 和实际 diff。该标签的 MCP 工具路径在前置 Hook 之后还有一次权限判断，再进入执行 |
+
+同一个工单若允许执行 Shell，单靠匹配编辑工具就挡不住 Shell 对文件的写入。给定位子 Agent 收窄工具，给修复者绑定工作目录与文件范围，并在实际执行环境落实约束。Hook 检查「本次提议是否满足前置条件」，工具权限检查「该身份能否调用」，最终 diff 和测试证明「实际改了什么」。 [Claude Code Hook 参考](https://code.claude.com/docs/en/hooks#pretooluse) · [OpenCode 1.2.0 工具执行源码](https://github.com/anomalyco/opencode/blob/v1.2.0/packages/opencode/src/session/prompt.ts#L726-L809) · [OpenCode 1.2.0 权限](https://github.com/anomalyco/opencode/blob/v1.2.0/packages/web/src/content/docs/permissions.mdx)
+
 ## 4. 让执行结果成为可验证的完成证据
 
 Planner 说「改好了」只产生一个完成提议。对于本章的 worker 任务，验收至少检查三个用例：持续失败只执行 3 次、第二次成功立即返回、第三次成功仍返回成功。检查结果要对应**最终工作区版本**，工具启动失败与断言没通过要能区分。如果写入后拿到的通过结果仍属于版本 0，任务就尚未验证。
@@ -104,6 +115,8 @@ Codex App Server 的工程说明展示了客户端协议如何连接共享的 Ha
 这个练习复用 [02 的 `mini_harness.py`](../01-first-agent/02-agent-loop.md#09-实践任务) 和 [04 的 `planning_worker.py`](04-planning-and-decision-systems.md#09-实践任务)。把那两段示例代码和以下 `harness_lab.py` 写到同一练习目录。建议先写一个连接已有 `run_plan` 的入口，再包一层 `execute`：先查允许的动作，再查注册表，最后运行强制 Hook 和原工具实现。原本的 Loop 和 Planner 负责继续推进与验收。
 
 使用 Python 3.10 或更新版本。运行 `python3 harness_lab.py --demo`，看一次 CLI 成功和一次 API 读完配置后被拒绝的轨迹。运行 `python3 harness_lab.py` 执行六项测试。本例在内存中模拟 CLI、API、工具注册和 Hook 超时。HTTP 服务、沙箱、持久化与真正的审批交互需要各自的适配和验证。
+
+对照产品表，分别找出「会话请求写入被策略拒绝」和「策略允许，必经 Hook 超时」两个用例。两者都没有分发 `edit_config`，但原因不同。本地 Harness 选择在权限检查后运行必经 Hook，并在超时时拒绝，这个顺序和失败策略是本实验的约定。
 
 ```python
 from dataclasses import replace
