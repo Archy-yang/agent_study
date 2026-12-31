@@ -200,6 +200,25 @@ flowchart TD
 
 想先看两个反馈分支如何运行，可以做[章末选做样例](#附录--两轮反馈练习)。
 
+### 同一组 worker 任务，什么时候值得用 Agent
+
+先预测下面三道题需要几次模型调用、几次工具读取。然后运行[章末同一个 Python 样例](#附录--两轮反馈练习)的 `python3 agent_basics_lab.py --compare`，核对两种方式的回答和调用数。
+
+- **单次 LLM 调用**收到完整题面后回答一次，任务期间无法补取证据。
+- **带工具的 Agent**用同一个模型替身接收相同题面。它可以请求只读工具，拿到观测后再决定下一步。两种方式使用同样的验收标准。
+
+两个诊断任务的题面都是「持续失败时执行了 4 次，目标是最多 3 次。定位原因」。两份 worker 夹具分别复现不同的原因，实例编号和预期答案都不会交给模型。另给一道信息已经齐全的题，检验带工具时能否直接回答。
+
+| 任务 | 验收依据 | 单次调用（模型 / 工具） | Agent（模型 / 工具） |
+| --- | --- | --- | --- |
+| 诊断 A · 循环边界多算了一次 | 复测得到 4 次，代码读取显示用了包含上界的条件 | 证据不足（1 / 0） | 确认循环边界（3 / 2） |
+| 诊断 B · 生效配置允许尝试 4 次 | 复测同样得到 4 次，检查发现循环边界正常，再读取生效配置得到 4 | 证据不足（1 / 0） | 确认配置原因（4 / 3） |
+| 规则解释 · 最多尝试 3 次，且首次计入，最多重试几次？ | 题面已经给出全部条件，答案是 2 次 | 通过（1 / 0） | 通过（1 / 0） |
+
+前两题中，单次调用报告证据不足是合理回答，但只完成了风险提示，尚未交付根因。单次调用完成 1/3，Agent 完成 3/3。相应的模型调用总数是 3 和 8，工具读取总数是 0 和 5。这里用调用次数衡量额外往返，样例使用确定性模型替身和内存工具，数值只适用于这组练习。用真实模型验证时，再记录端到端耗时、Token 和费用。
+
+题面已经给齐规则时，一次调用就够了。若你能预先确定证据清单，可以让固定工作流先复测、读取循环和配置，再把结果一起交给模型。这里值得观察的是诊断 B 的第三次读取只在看到正常循环边界后才发生。真实排障中，若后续可能要在配置、部署版本和队列重投之间选路径，且现场取证能改变结论，再考虑用 Agent 动态推进。让它在证据齐全或预算用尽时停下，并交代还缺什么。
+
 ## 10 评测与验证
 
 | 用例 | 通过条件 |
@@ -241,7 +260,7 @@ flowchart TD
 <details>
 <summary>选做：运行两轮反馈的 Python 样例</summary>
 
-把代码保存为 `agent_basics_lab.py`。用 Python 3.10 或更新版本运行 `python3 agent_basics_lab.py --demo` 看两个分支，运行 `python3 agent_basics_lab.py` 验收。样例只产生修改提议，工具接口保持只读。
+把代码保存为 `agent_basics_lab.py`。用 Python 3.10 或更新版本运行 `python3 agent_basics_lab.py --demo` 看两个反馈分支，运行 `python3 agent_basics_lab.py --compare` 对照单次调用与 Agent，运行 `python3 agent_basics_lab.py` 验收。样例只读取内存里的 worker 夹具。
 
 ```python
 from dataclasses import dataclass
@@ -327,6 +346,66 @@ def demo():
             print("Next proposal:", propose_after(answer))
 
 
+DIAGNOSIS = "持续失败时执行了 4 次，目标是最多 3 次。定位原因。"
+RULE = "最多尝试 3 次，且首次计入，最多重试几次？"
+CASES = (
+    ("boundary", DIAGNOSIS, Worker(True, 3), "boundary"),
+    ("config", DIAGNOSIS, Worker(False, 4), "config"),
+    ("rule", RULE, Worker(False, 3), "2 retries"),
+)
+
+
+def model_reply(question, history, *, tools_available):
+    """Return an answer or a proposed read using only the supplied context."""
+    if question == RULE:
+        return "2 retries", None
+    if not tools_available:
+        return "insufficient evidence", None
+    if not history:
+        return None, "verify"
+
+    decision = propose_after(history[-1])
+    if decision == "propose_boundary_edit":
+        return "boundary", None
+    if decision == "propose_config_edit":
+        return "config", None
+    if decision == "review_evidence":
+        return "insufficient evidence", None
+    return None, decision
+
+
+def answer_once(question):
+    answer, _ = model_reply(question, (), tools_available=False)
+    return answer, 1, ()
+
+
+def answer_with_tools(question, worker):
+    history = []
+    for model_calls in range(1, 5):
+        answer, action = model_reply(question, history, tools_available=True)
+        if action is None:
+            return answer, model_calls, tuple(history)
+        if model_calls == 4:
+            return "budget exhausted", model_calls, tuple(history)
+        history.append(worker.read(action))
+
+
+def compare():
+    for label, runner in (
+        ("single", lambda question, worker: answer_once(question)),
+        ("agent", answer_with_tools),
+    ):
+        passed = model_total = tool_total = 0
+        for name, question, worker, expected in CASES:
+            answer, model_calls, history = runner(question, worker)
+            passed += answer == expected
+            model_total += model_calls
+            tool_total += len(history)
+            actions = ", ".join(item.action for item in history) or "none"
+            print(f"{label} {name}: {answer}; model={model_calls}, reads={actions}")
+        print(f"{label} passed={passed}/{len(CASES)}, model={model_total}, tools={tool_total}")
+
+
 class FirstAgentTests(unittest.TestCase):
     def test_same_symptom_leads_to_different_actions_after_inspection(self):
         boundary, route_boundary = two_rounds(Worker(True, 3))
@@ -370,10 +449,30 @@ class FirstAgentTests(unittest.TestCase):
         evidence = Worker(True, 3).read("verify")
         self.assertFalse(has_current_verification(evidence, 0))
 
+    def test_same_diagnosis_question_requires_live_evidence(self):
+        for name, question, worker, expected in CASES[:2]:
+            with self.subTest(case=name):
+                self.assertEqual(answer_once(question), ("insufficient evidence", 1, ()))
+                answer, model_calls, history = answer_with_tools(question, worker)
+                expected_reads = ("verify", "inspect")
+                if expected == "config":
+                    expected_reads += ("inspect_config",)
+                self.assertEqual(tuple(item.action for item in history), expected_reads)
+                self.assertEqual(model_calls, len(expected_reads) + 1)
+                self.assertEqual(answer, expected)
+
+    def test_rule_question_uses_one_model_call_and_no_tools_in_both_modes(self):
+        _, question, worker, expected = CASES[2]
+        result = (expected, 1, ())
+        self.assertEqual(answer_once(question), result)
+        self.assertEqual(answer_with_tools(question, worker), result)
+
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--demo"]:
         demo()
+    elif sys.argv[1:] == ["--compare"]:
+        compare()
     else:
         unittest.main(verbosity=2)
 ```
