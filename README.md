@@ -72,5 +72,10 @@ flowchart TD
 | [08 Harness](02-core-mechanisms/08-harness-engineering.md#6-手写一条共用的执行链) | 02 的 `mini_harness.py`、04 的 `planning_worker.py` | 保存 `harness_lab.py`，运行 `python3 harness_lab.py`；加 `--demo` 看两条执行轨迹。 |
 | [11 Evaluation](03-reliable-agents/11-agent-evaluation-and-observability.md#6-手写一个-trace-评分器和-ab-练习) | 02 的 `mini_harness.py`、04 的 `planning_worker.py` | 保存 `evaluation_lab.py`，运行 `python3 evaluation_lab.py`；加 `--demo` 看 Trace 和对照评分。 |
 | [12 Multi-Agent](03-reliable-agents/12-multi-agent-engineering.md#7-手写一次委派和独立验收) | 02 的 `mini_harness.py`、04 的 `planning_worker.py`、11 的 `evaluation_lab.py` | 保存 `multi_agent_lab.py`，运行 `python3 multi_agent_lab.py`；加 `--demo` 看单 Agent 与多 Agent 的基线对照。 |
+| [13 交互协议与 SDK](03-reliable-agents/13-agent-protocols-and-sdk.md#5-手写一次断线后的审批恢复) | 独立练习 | 从仓库根目录运行 [event_replay_lab.py](labs/13-agent-protocols/event_replay_lab.py)；加 `--demo` 看审批回复丢失后的事件补发。 |
 | [14 Coding Agent](04-special-topics/14-coding-agent-engineering.md#毕业实验) | 独立练习，脚本会创建临时 Git 仓库和 Go 样例 | 保存 `coding_worktree_lab.py`，运行 `python3 coding_worktree_lab.py --require-go`。 |
-| 01、03、05–07、09–10、13、15–20 | 按各章说明独立运行 | 使用对应章节的文件名和命令。17 的模型网关和 ASR CSV 是两个独立练习。 |
+| [15 企业 Agent 与数字员工](04-special-topics/15-enterprise-agents-and-digital-workers.md#5-手写团队告警接收与交接) | 独立练习 | 从仓库根目录运行 [enterprise_router_lab.py](labs/15-enterprise-agents/enterprise_router_lab.py)；加 `--demo` 看告警分流、值班交接与恢复核验。 |
+| [16 Agent Platform Engineering](04-special-topics/16-agent-platform-engineering.md#6-本地演练并发预留和故障接管) | 独立练习 | 从仓库根目录运行 [platform_admission_lab.py](labs/16-agent-platform/platform_admission_lab.py)；加 `--demo` 看并发配额预留和租约接管。 |
+| [17 AI Infra 与成本治理](04-special-topics/17-ai-infra-and-cost-governance.md#6-手写路由与尝试级用量账本) | 租户结算复用同目录的网关账本，ASR CSV 独立运行 | 脚本已放在 [labs/17-ai-infra](labs/17-ai-infra/)，从仓库根目录按章内命令运行。 |
+| [20 软件与分布式系统基础](reference/20-software-and-distributed-systems.md#5-手写一条可重投可取消的执行链) | 独立练习 | 从仓库根目录运行 [state_machine_lab.py](labs/20-distributed-systems/state_machine_lab.py)；加 `--demo` 看 ACK 丢失后的重投和取消竞争。 |
+| 01、03、05–07、09–10、18–19 | 按各章说明独立运行 | 使用对应章节的文件名和命令。 |
